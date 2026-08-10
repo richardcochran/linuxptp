@@ -902,6 +902,43 @@ respectively.
 The default is 0.0.
 
 .TP
+.B popcorn_max_consecutive_spike_rejects
+The number of consecutive samples flagged as spikes before the filter accepts
+the latest sample as a legitimate regime change.  For example, with the
+default of 3, the first two spikes are suppressed and the third is accepted.
+Set to 0 to disable spike rejection. The default is 3.
+
+.TP
+.B popcorn_min_jitter
+The minimum jitter floor in nanoseconds for the popcorn spike filter.
+When the computed jitter drops below this value (e.g., due to a very stable
+grandmaster), the filter uses this minimum instead. This prevents false
+spike detections when jitter approaches zero. Set to 0 to disable the floor.
+The default is 0.
+
+.TP
+.B popcorn_spike_filter
+Enable the popcorn spike filter to suppress sudden offset spikes in the servo.
+When enabled, the filter detects offset changes that exceed the threshold
+(defined by popcorn_spike_gate) and suppresses them to prevent clock
+instability. The filter only operates when the servo is in the SERVO_LOCKED
+or SERVO_LOCKED_STABLE state and requires a full window of eight offset
+samples before it begins evaluating spikes. Once
+popcorn_max_consecutive_spike_rejects samples are consecutively flagged as
+spikes, the filter accepts the last of them as the new offset regime,
+assuming a legitimate step rather than transient spikes. Inspired by the NTP
+popcorn spike suppressor (RFC 5905, Appendix A.5.2).
+The default is 0 (disabled).
+
+.TP
+.B popcorn_spike_gate
+The threshold multiplier for the popcorn spike filter. An offset sample is
+considered a spike and suppressed if the offset delta exceeds this value
+multiplied by the current offset jitter, and the time since the last offset
+is less than twice the sync interval. Valid range is 1 to 16.
+The default is 3.
+
+.TP
 .B productDescription
 The product description string. Allowed values must be of the form
 manufacturerName;modelNumber;instanceIdentifier and contain at most 64

@@ -36,6 +36,7 @@
 #include "missing.h"
 #include "msg.h"
 #include "phc.h"
+#include "popcorn_filter.h"
 #include "port.h"
 #include "sad.h"
 #include "servo.h"
@@ -115,6 +116,7 @@ struct clock {
 	int sde;
 	int free_running;
 	int freq_est_interval;
+	int sync_interval; /* log base 2 of the current GM Sync interval */
 	int local_sync_uncertain;
 	int write_phase_mode;
 	int grand_master_capable; /* for 802.1AS only */
@@ -151,6 +153,7 @@ struct clock {
 	struct time_zone tz[MAX_TIME_ZONES];
 	struct ClockIdentity ext_gm_identity;
 	int ext_gm_steps_removed;
+	struct popcorn_filter *popcorn_filter;
 };
 
 struct clock the_clock;
@@ -368,6 +371,7 @@ void clock_destroy(struct clock *c)
 	stats_destroy(c->stats.offset);
 	stats_destroy(c->stats.freq);
 	stats_destroy(c->stats.delay);
+	popcorn_filter_destroy(c->popcorn_filter);
 	if (c->sanity_check) {
 		clockcheck_destroy(c->sanity_check);
 	}
@@ -1202,6 +1206,21 @@ struct clock *clock_create(enum clock_type type, struct config *config,
 		config_get_int(config, NULL, "G.8275.defaultDS.localPriority");
 	c->max_steps_removed = config_get_int(config, NULL,"maxStepsRemoved");
 	c->clock_class_threshold = config_get_int(config, NULL, "clock_class_threshold");
+	if (config_get_int(config, NULL, "popcorn_spike_filter")) {
+		int spike_gate = config_get_int(config, NULL,
+						"popcorn_spike_gate");
+		int min_jitter = config_get_int(config, NULL,
+						"popcorn_min_jitter");
+		int consecutive_rejects = config_get_int(config, NULL,
+				"popcorn_max_consecutive_spike_rejects");
+		c->popcorn_filter = popcorn_filter_create(spike_gate,
+							  min_jitter,
+							  consecutive_rejects);
+		if (!c->popcorn_filter) {
+			pr_err("failed to create popcorn filter");
+			return NULL;
+		}
+	}
 
 	/* Harmonize the twoStepFlag with the time_stamping option. */
 	if (config_harmonize_onestep(config)) {
@@ -2042,6 +2061,7 @@ int clock_switch_phc(struct clock *c, int phc_index)
 	c->clkid = clkid;
 	c->servo = servo;
 	c->servo_state = SERVO_UNLOCKED;
+	popcorn_filter_reset(c->popcorn_filter);
 
 	pr_info("Switched to /dev/ptp%d as PTP clock", phc_index);
 
@@ -2112,6 +2132,19 @@ enum servo_state clock_synchronize(struct clock *c, tmv_t ingress, tmv_t origin)
 	}
 
 	offset = tmv_to_nanoseconds(c->master_offset);
+	if (c->popcorn_filter) {
+		if (popcorn_filter_sample(c->popcorn_filter, c->servo_state,
+					  c->sync_interval, offset)) {
+			pl_notice(300, "popcorn filter: spike suppressed "
+				  "(%" PRId64 " ns)", offset);
+			/*
+			 * Keep tsproc rate ratio updated from the prior locked
+			 * rate for correct timestamping of subsequent messages.
+			 */
+			tsproc_set_clock_rate_ratio(c->tsproc, clock_rate_ratio(c));
+			return c->servo_state;
+		}
+	}
 	adj = servo_sample(c->servo, offset, tmv_to_nanoseconds(ingress),
 			   weight, &state);
 	c->servo_state = state;
@@ -2135,6 +2168,7 @@ enum servo_state clock_synchronize(struct clock *c, tmv_t ingress, tmv_t origin)
 					-tmv_to_nanoseconds(c->master_offset));
 		}
 		tsproc_reset(c->tsproc, 0);
+		popcorn_filter_reset(c->popcorn_filter);
 		clock_step_window(c);
 		break;
 	case SERVO_LOCKED:
@@ -2171,6 +2205,7 @@ enum servo_state clock_synchronize(struct clock *c, tmv_t ingress, tmv_t origin)
 
 servo_unlock:
 	servo_reset(c->servo);
+	popcorn_filter_reset(c->popcorn_filter);
 	c->servo_state = SERVO_UNLOCKED;
 	return SERVO_UNLOCKED;
 }
@@ -2178,6 +2213,8 @@ servo_unlock:
 void clock_sync_interval(struct clock *c, int n)
 {
 	int shift;
+
+	c->sync_interval = n;
 
 	shift = c->freq_est_interval - n;
 	if (shift < 0)
@@ -2370,6 +2407,7 @@ void clock_check_ts(struct clock *c, uint64_t ts)
 {
 	if (c->sanity_check && clockcheck_sample(c->sanity_check, ts)) {
 		servo_reset(c->servo);
+		popcorn_filter_reset(c->popcorn_filter);
 	}
 }
 
